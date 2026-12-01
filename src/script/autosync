@@ -32,6 +32,7 @@ import gzip
 from optparse import OptionParser, Values
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -55,6 +56,15 @@ import lputils
 
 CONSUMER_KEY = "autosync"
 AUTOSYNC_BOT_ACCOUNT = "ubuntu-archive-autosync-bot"
+
+# Socket timeout (seconds) for network operations, in particular Launchpad
+# webservice calls.  httplib2 (used by launchpadlib) blocks forever by
+# default if Launchpad accepts a connection but never responds, which has
+# stalled sync runs for hours.  This bounds each connect/read, turning
+# such hangs into TimeoutError (retried/skipped as a TRANSIENT_ERROR).
+# It applies per socket operation, not per request, and is well above
+# Launchpad's own server-side request timeout.
+LAUNCHPAD_TIMEOUT = 120
 
 
 default_suite = {
@@ -412,8 +422,8 @@ def architectures_allowed(dsc, target):
 #  - DownloadError: ubuntutools failing to fetch a file from Launchpad.
 #  - ServerError: Launchpad webservice non-2xx responses (e.g. 503).
 #  - OSError: socket-level failures, including ConnectionError (e.g.
-#    http.client.RemoteDisconnected), TimeoutError/socket.timeout and
-#    ssl.SSLError.
+#    http.client.RemoteDisconnected), TimeoutError/socket.timeout (see
+#    LAUNCHPAD_TIMEOUT) and ssl.SSLError.
 #  - ProxyError: the HTTP proxy refusing/failing the CONNECT to Launchpad
 #    (e.g. "500 Internal Server Error" from the egress proxy).
 #  - HttpLib2Error: other httplib2 failures, e.g. ServerNotFoundError.
@@ -836,8 +846,15 @@ def main():
         parser.error("This program does not accept any non-option arguments.")
 
     apt_pkg.init()
+    # Set a process-wide default socket timeout, not just the timeout for
+    # our own Launchpad session: ubuntutools creates its own separate
+    # (anonymous) Launchpad session internally when fetching source
+    # packages, which we can't pass a timeout to, and httplib2 falls back
+    # to the socket default when no explicit timeout is given.
+    socket.setdefaulttimeout(LAUNCHPAD_TIMEOUT)
     options.launchpad = Launchpad.login_with(
-        CONSUMER_KEY, options.launchpad_instance, version="devel")
+        CONSUMER_KEY, options.launchpad_instance, version="devel",
+        timeout=LAUNCHPAD_TIMEOUT)
 
     options.source = Values()
     options.source.launchpad = options.launchpad

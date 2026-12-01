@@ -120,6 +120,8 @@ def configure_script_main(monkeypatch, script_autosync, fake_log_file):
     monkeypatch.setattr(script_autosync.sys, "stdout", FakeStdout())
     monkeypatch.setattr(script_autosync.sys, "argv", ["autosync", "--log-directory", "/logs"])
     monkeypatch.setattr(script_autosync.apt_pkg, "init", lambda: None)
+    # Don't leak a process-wide socket timeout into other tests.
+    monkeypatch.setattr(script_autosync.socket, "setdefaulttimeout", lambda timeout: None)
     monkeypatch.setattr(
         script_autosync.Launchpad,
         "login_with",
@@ -241,6 +243,37 @@ def test_main_updates_current_log_symlink_even_if_run_crashes(monkeypatch):
             "/logs/current.log",
         )
     ]
+
+
+def test_main_sets_socket_and_launchpad_timeouts(monkeypatch):
+    """Launchpad calls must not be able to block forever.
+
+    Regression test: a sync run hung for hours in a blocking read() on a
+    Launchpad webservice connection, since httplib2 has no timeout by
+    default.  Both our own session and the process-wide socket default
+    (used by ubuntutools' internal Launchpad session) must be bounded.
+    """
+    script_autosync = load_script_module(monkeypatch)
+    fake_log_file = FakeLogFile()
+    configure_script_main(monkeypatch, script_autosync, fake_log_file)
+    monkeypatch.setattr(script_autosync.os, "unlink", lambda path: None)
+    monkeypatch.setattr(script_autosync.os, "symlink", lambda target, link_name: None)
+
+    default_timeouts = []
+    monkeypatch.setattr(script_autosync.socket, "setdefaulttimeout", default_timeouts.append)
+    login_kwargs = []
+    original_login_with = script_autosync.Launchpad.login_with
+
+    def recording_login_with(*args, **kwargs):
+        login_kwargs.append(kwargs)
+        return original_login_with(*args, **kwargs)
+
+    monkeypatch.setattr(script_autosync.Launchpad, "login_with", recording_login_with)
+
+    script_autosync.main()
+
+    assert default_timeouts == [script_autosync.LAUNCHPAD_TIMEOUT]
+    assert login_kwargs[0]["timeout"] == script_autosync.LAUNCHPAD_TIMEOUT
 
 
 def test_run_sync_differences_logs_traceback_to_stdout_and_flushes(monkeypatch):
