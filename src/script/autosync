@@ -32,7 +32,6 @@ import gzip
 from optparse import OptionParser, Values
 import os
 import shutil
-import ssl
 import subprocess
 import sys
 import tempfile
@@ -45,6 +44,8 @@ except ImportError:
 
 import apt_pkg
 from debian import deb822
+from httplib2 import HttpLib2Error
+from httplib2.socks import ProxyError
 from launchpadlib.launchpad import Launchpad
 from lazr.restfulclient.errors import ServerError
 from ubuntutools.archive import DownloadError, SourcePackage
@@ -405,23 +406,32 @@ def architectures_allowed(dsc, target):
     return False
 
 
+# Errors that indicate a transient network/Launchpad problem rather than a
+# bug, and are therefore worth retrying (and, for a single package, worth
+# skipping rather than aborting the whole run):
+#  - DownloadError: ubuntutools failing to fetch a file from Launchpad.
+#  - ServerError: Launchpad webservice non-2xx responses (e.g. 503).
+#  - OSError: socket-level failures, including ConnectionError (e.g.
+#    http.client.RemoteDisconnected), TimeoutError/socket.timeout and
+#    ssl.SSLError.
+#  - ProxyError: the HTTP proxy refusing/failing the CONNECT to Launchpad
+#    (e.g. "500 Internal Server Error" from the egress proxy).
+#  - HttpLib2Error: other httplib2 failures, e.g. ServerNotFoundError.
+TRANSIENT_ERRORS = (
+    DownloadError, ServerError, OSError, ProxyError, HttpLib2Error)
+
+
 def retry_errors(func):
-    # Launchpad (both the librarian and the webservice API) occasionally
-    # fails transiently: 502/503 responses, read timeouts, dropped
-    # connections, etc.  Retry any of these a bounded number of times with
-    # backoff instead of only the ones that expose a recognisable HTTP
-    # status code, then give up and let the caller decide what to do
-    # (skip the package, or let the exception propagate).
-    #
-    # ConnectionError covers things like http.client.RemoteDisconnected
-    # (the connection being dropped mid-request), and ServerError covers
-    # Launchpad webservice calls returning a non-2xx response (most
-    # commonly a 503 while Launchpad is temporarily unavailable).
+    """Call func(), retrying TRANSIENT_ERRORS with exponential backoff.
+
+    After the final attempt the error is re-raised, leaving the caller to
+    decide what to do (skip the package, or let the exception propagate).
+    """
     max_retries = 7
     for retry_count in range(max_retries):
         try:
             return func()
-        except (ssl.SSLError, DownloadError, ConnectionError, ServerError):
+        except TRANSIENT_ERRORS:
             if retry_count == max_retries - 1:
                 raise
             time.sleep(int(2 ** retry_count))
@@ -441,7 +451,7 @@ def sync_one_difference(options, binary_map, difference, source_names):
         # download (e.g. Launchpad librarian timeouts/outages) doesn't
         # take down the whole sync run.
         retry_errors(lambda: from_srcpkg.dsc)
-    except (DownloadError, ssl.SSLError) as e:
+    except TRANSIENT_ERRORS as e:
         print("[Skipping (download failed)] %s: %s" % (src, e))
         return False
 
@@ -452,7 +462,7 @@ def sync_one_difference(options, binary_map, difference, source_names):
         to_srcpkg.distribution = options.target.distribution.name
         try:
             retry_errors(lambda: to_srcpkg.dsc)
-        except (DownloadError, ssl.SSLError) as e:
+        except TRANSIENT_ERRORS as e:
             print("[Skipping (download failed)] %s: %s" % (src, e))
             return False
         if not from_srcpkg.dsc.compare_dsc(to_srcpkg.dsc):

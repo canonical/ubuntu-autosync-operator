@@ -61,6 +61,15 @@ def load_script_module(monkeypatch):
     debian.deb822 = object()
     monkeypatch.setitem(sys.modules, "debian", debian)
 
+    # Mirror the real hierarchy: neither inherits from OSError.
+    httplib2 = ModuleType("httplib2")
+    httplib2.HttpLib2Error = type("HttpLib2Error", (Exception,), {})
+    httplib2_socks = ModuleType("httplib2.socks")
+    httplib2_socks.ProxyError = type("ProxyError", (Exception,), {})
+    httplib2.socks = httplib2_socks
+    monkeypatch.setitem(sys.modules, "httplib2", httplib2)
+    monkeypatch.setitem(sys.modules, "httplib2.socks", httplib2_socks)
+
     launchpadlib = ModuleType("launchpadlib")
     launchpadlib_launchpad = ModuleType("launchpadlib.launchpad")
 
@@ -314,6 +323,83 @@ def test_retry_errors_gives_up_after_max_retries(monkeypatch):
         script_autosync.retry_errors(always_fails)
 
     assert len(attempts) == 7
+
+
+@pytest.mark.parametrize(
+    "error_factory",
+    [
+        lambda m: m.ProxyError((500, b"Internal Server Error")),
+        lambda m: m.HttpLib2Error("Unable to find the server"),
+        lambda m: TimeoutError("timed out"),
+    ],
+    ids=["proxy-error", "httplib2-error", "timeout"],
+)
+def test_retry_errors_retries_proxy_httplib2_and_timeout_errors(monkeypatch, error_factory):
+    """Errors seen from the egress proxy / httplib2 / timeouts should retry.
+
+    Regression test: a "500 Internal Server Error" from the HTTP proxy
+    (httplib2.socks.HTTPError, a ProxyError) was not retried at all.
+    """
+    script_autosync = load_script_module(monkeypatch)
+    monkeypatch.setattr(script_autosync.time, "sleep", lambda seconds: None)
+
+    attempts = []
+
+    def flaky():
+        attempts.append(None)
+        if len(attempts) < 2:
+            raise error_factory(script_autosync)
+        return "ok"
+
+    assert script_autosync.retry_errors(flaky) == "ok"
+    assert len(attempts) == 2
+
+
+def test_retry_errors_does_not_retry_programming_errors(monkeypatch):
+    """Non-transient errors (bugs) must propagate immediately."""
+    script_autosync = load_script_module(monkeypatch)
+    monkeypatch.setattr(script_autosync.time, "sleep", lambda seconds: None)
+
+    attempts = []
+
+    def buggy():
+        attempts.append(None)
+        raise KeyError("oops")
+
+    with pytest.raises(KeyError):
+        script_autosync.retry_errors(buggy)
+
+    assert len(attempts) == 1
+
+
+def test_sync_one_difference_skips_package_when_retries_exhausted(monkeypatch):
+    """A package that keeps failing transiently is skipped, not fatal.
+
+    Regression test: once retries were exhausted, errors other than
+    DownloadError/SSLError propagated out of sync_one_difference and
+    aborted the whole sync run instead of just skipping that package.
+    """
+    script_autosync = load_script_module(monkeypatch)
+    monkeypatch.setattr(script_autosync.time, "sleep", lambda seconds: None)
+
+    class FailingSourcePackage:
+        def __init__(self, package, version):
+            self.distribution = None
+
+        @property
+        def dsc(self):
+            raise script_autosync.ProxyError((500, b"Internal Server Error"))
+
+    monkeypatch.setattr(script_autosync, "GenericSourcePackage", FailingSourcePackage)
+
+    options = SimpleNamespace(source=SimpleNamespace(distribution=SimpleNamespace(name="debian")))
+    difference = SimpleNamespace(
+        sourcepackagename="0c-ime", parent_source_version="0.2.13+ds-1", source_version=None
+    )
+    source_names = []
+
+    assert script_autosync.sync_one_difference(options, {}, difference, source_names) is False
+    assert source_names == []
 
 
 def test_already_in_target_series_retries_transient_launchpad_error(monkeypatch):
